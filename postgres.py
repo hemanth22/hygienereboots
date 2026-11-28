@@ -3,9 +3,7 @@ import psycopg2
 import requests
 import logging
 
-# Configure Logging
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+
 
 # Environment Variables
 POSTGRES_HOST = os.environ.get('postgres_host')
@@ -29,3 +27,16 @@ def get_db_connection():
     except psycopg2.Error as e:
         logger.error(f"Error connecting to PostgreSQL: {e}")
         return None
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+    logger = logging.getLogger(__name__)
+
+    conn = get_db_connection()
+    if conn:
+        with conn, conn.cursor() as cur:
+            cur.execute("SELECT version();")
+            logger.info("Postgres connected: %s", cur.fetchone()[0])
+        conn.close()
+    else:
+        logger.error("Postgres connection failed")

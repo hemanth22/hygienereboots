@@ -18,11 +18,17 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+import logging
+
+logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- #
 # Static data
 # --------------------------------------------------------------------------- #
 STATIC_FILE = Path(__file__).with_name("changestatic.json")
+
+logger.debug("LOADED STATIC PATH:", STATIC_FILE)
 
 
 def load_static(path: Path = STATIC_FILE) -> dict[str, Any]:
