@@ -1,8 +1,12 @@
 """
 Change Management API - change ticket creation driven by changestatic.json.
 
+Tickets are stored in PostgreSQL (see postgres.py and db/schema.sql).
+
 Run:
-    python -m pip install fastapi uvicorn --user
+    python -m pip install -r requirements.txt
+    psql "<connection uri>" -f db/schema.sql        # once
+    set postgres_host / postgres_port / postgres_db / postgres_user / postgres_password
     python -m uvicorn main:app --reload
 
 Docs: http://127.0.0.1:8000/docs
@@ -11,14 +15,16 @@ Docs: http://127.0.0.1:8000/docs
 from __future__ import annotations
 
 import json
-import threading
-from datetime import datetime, timezone
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-import logging
+
+import postgres as db
 
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -28,7 +34,7 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 STATIC_FILE = Path(__file__).with_name("changestatic.json")
 
-logger.debug("LOADED STATIC PATH:", STATIC_FILE)
+logger.debug("LOADED STATIC PATH: %s", STATIC_FILE)
 
 
 def load_static(path: Path = STATIC_FILE) -> dict[str, Any]:
@@ -203,82 +209,56 @@ def _match_choice(value: Optional[str], allowed: list[str]) -> Optional[str]:
 
 
 # --------------------------------------------------------------------------- #
-# In-memory store (swap for a DB in production)
+# PostgreSQL store (tables from db/schema.sql, queries in postgres.py)
 # --------------------------------------------------------------------------- #
 class ChangeStore:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._seq = 0
-        self._tickets: dict[str, ChangeTicket] = {}
-
     def create(self, req: ChangeCreateRequest) -> ChangeTicket:
-        with self._lock:
-            self._seq += 1
-            number = f"CHG{self._seq:07d}"
-            now = datetime.now(timezone.utc)
-            details = req.model_dump(by_alias=True, exclude_none=True)
-            ticket = ChangeTicket(
-                CHANGENUMBER=number,
-                CHANGEEVENT=STATIC["CHANGEEVENT"],
-                CREATEDAT=now,
-                UPDATEDAT=now,
-                DETAILS=details,
-                STATUSHISTORY=[
-                    StatusHistoryEntry(
-                        CHANGEEVENT=STATIC["CHANGEEVENT"],
-                        FROMSTATUS=None,
-                        TOSTATUS=details["STATUS"],
-                        CHANGEDAT=now,
-                    )
-                ],
-            )
-            self._tickets[number] = ticket
-            return ticket
+        details = req.model_dump(by_alias=True, exclude_none=True)
+        with db.transaction() as cur:
+            number = db.insert_change(cur, STATIC["CHANGEEVENT"], details)
+            return ChangeTicket.model_validate(db.get_change(cur, number))
 
     def update_status(self, number: str, req: StatusUpdateRequest) -> ChangeTicket:
-        with self._lock:
-            ticket = self._tickets.get(number.upper())
-            if ticket is None:
+        target = _match_choice(req.status, STATIC["STATUS"])
+        if target is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"STATUS: '{req.status}' is not one of {STATIC['STATUS']}",
+            )
+
+        with db.transaction() as cur:
+            # Row lock serialises concurrent status changes on the same ticket
+            current = db.lock_change_status(cur, number)
+            if current is None:
                 raise HTTPException(status_code=404, detail=f"Change {number} not found")
 
-            target = _match_choice(req.status, STATIC["STATUS"])
-            if target is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"STATUS: '{req.status}' is not one of {STATIC['STATUS']}",
-                )
-
-            current = ticket.details["STATUS"]
             allowed = TRANSITIONS.get(current, [])
             if target not in allowed:
                 raise HTTPException(
                     status_code=409,
                     detail={
-                        "message": f"Cannot move {ticket.change_number} from {current} to {target}",
+                        "message": f"Cannot move {number.upper()} from {current} to {target}",
                         "CURRENTSTATUS": current,
                         "ALLOWEDNEXTSTATUS": allowed,
                     },
                 )
 
-            now = datetime.now(timezone.utc)
-            ticket.details["STATUS"] = target
-            ticket.updated_at = now
-            ticket.status_history.append(
-                StatusHistoryEntry(
-                    CHANGEEVENT=STATUS_STATIC["CHANGEEVENT"],
-                    FROMSTATUS=current,
-                    TOSTATUS=target,
-                    COMMENT=req.comment,
-                    CHANGEDAT=now,
-                )
+            db.update_change_status(
+                cur, number, STATUS_STATIC["CHANGEEVENT"], current, target, req.comment
             )
-            return ticket
+            return ChangeTicket.model_validate(db.get_change(cur, number))
 
     def get(self, number: str) -> Optional[ChangeTicket]:
-        return self._tickets.get(number.upper())
+        with db.transaction() as cur:
+            row = db.get_change(cur, number)
+        return ChangeTicket.model_validate(row) if row else None
 
-    def list(self) -> list[ChangeTicket]:
-        return list(self._tickets.values())
+    def list(
+        self, status_filter: Optional[str] = None, environment: Optional[str] = None
+    ) -> list[ChangeTicket]:
+        with db.transaction() as cur:
+            rows = db.list_changes(cur, status_filter, environment)
+        return [ChangeTicket.model_validate(r) for r in rows]
 
 
 store = ChangeStore()
@@ -286,12 +266,21 @@ store = ChangeStore()
 # --------------------------------------------------------------------------- #
 # API
 # --------------------------------------------------------------------------- #
-app = FastAPI(title="Change Management API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init_pool()
+    try:
+        yield
+    finally:
+        db.close_pool()
+
+
+app = FastAPI(title="Change Management API", version="1.0.0", lifespan=lifespan)
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "database": "ok" if db.ping() else "unreachable"}
 
 
 @app.get("/changes/options")
@@ -323,12 +312,7 @@ def list_changes(
     status_filter: Optional[str] = Query(default=None, alias="status"),
     environment: Optional[str] = None,
 ) -> list[ChangeTicket]:
-    tickets = store.list()
-    if status_filter:
-        tickets = [t for t in tickets if t.details["STATUS"].casefold() == status_filter.casefold()]
-    if environment:
-        tickets = [t for t in tickets if t.details["ENVIRONMENT"].casefold() == environment.casefold()]
-    return tickets
+    return store.list(status_filter, environment)
 
 
 @app.get("/changes/{change_number}", response_model=ChangeTicket, response_model_by_alias=True)

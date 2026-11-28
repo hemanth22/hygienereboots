@@ -6,7 +6,8 @@ A small FastAPI service for creating change tickets and moving them through an a
 
 | File | Purpose |
 | --- | --- |
-| [main.py](main.py) | The API: request validation, in-memory ticket store, endpoints |
+| [main.py](main.py) | The API: request validation, ticket store, endpoints |
+| [postgres.py](postgres.py) | PostgreSQL connection pool and the queries that save and load tickets (tables from [db/schema.sql](db/schema.sql)) |
 | [changestatic.json](changestatic.json) | Dropdown values for each field and the status transition table |
 | [createchange.ps1](createchange.ps1) | Sample PowerShell client that creates a change |
 | [getchange.ps1](getchange.ps1) | Sample PowerShell client that fetches a change and walks it from DRAFT to IMPLEMENT |
