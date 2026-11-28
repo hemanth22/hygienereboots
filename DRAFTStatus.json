@@ -1,0 +1,41 @@
+{
+  "CHANGENUMBER": "CHG0000001",
+  "CHANGEEVENT": "CREATE",
+  "CREATEDAT": "2026-11-28T13:27:09.275953Z",
+  "UPDATEDAT": "2026-11-28T13:27:09.275953Z",
+  "DETAILS": {
+    "CHANGETYPE1": "NORMAL",
+    "CHANGETYPE2": "BAU",
+    "CHANGETYPE3": "MAINTENENACE",
+    "CHANGE_CATEGORY": "INFRASTRUCTURE",
+    "CHANGEIMPACT": "LOW",
+    "CHANGESUMMARY": "Automated hygiene server reboots change",
+    "CHANGEDESCRIPTION": "Automated hygiene server reboots change to reboot servers which are not restart for more than 120 days",
+    "UATSIGNOFF": "NO",
+    "REGRESSIONSIGNOFF": "NO",
+    "PERFORMANCESIGNOFF": "NO",
+    "ROLLBACKSIGNOFF": "NO",
+    "UATNAJUSTIFICATION": "Restart Servers/Services",
+    "REGRESSIONNAJUSTIFICATION": "Restart Servers/Services",
+    "PERFORMANCENAJUSTIFICATION": "Restart Servers/Services",
+    "ROLLBACKNAJUSTIFICATION": "Restart Servers/Services",
+    "IMPLEMENTATIONPLAN": "Automated hygiene server reboots change to reboot servers which are not restart for more than 120 days",
+    "POSTIMPLEMENTATIONVALIDATIONPLAN": "Once reboot is completed check servers are reachable and check uptime -s and ensure netprobes are up",
+    "ROLLBACKPLAN": "NA",
+    "POSTROLLBACKVALIDATIONPLAN": "NA",
+    "IMPACTED_COUNTRY": [
+      "UNITED KINGDOM"
+    ],
+    "ENVIRONMENT": "PRODUCTION",
+    "STATUS": "DRAFT"
+  },
+  "STATUSHISTORY": [
+    {
+      "CHANGEEVENT": "CREATE",
+      "FROMSTATUS": null,
+      "TOSTATUS": "DRAFT",
+      "COMMENT": null,
+      "CHANGEDAT": "2026-11-28T13:27:09.275953Z"
+    }
+  ]
+}
