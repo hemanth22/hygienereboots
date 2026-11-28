@@ -14,32 +14,64 @@ Docs: http://127.0.0.1:8000/docs
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
+import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import postgres as db
 
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+# --------------------------------------------------------------------------- #
+# Logging
+#   LOG_LEVEL env var: DEBUG | INFO (default) | WARNING | ERROR
+#   Every line carries the request id (also returned as the X-Request-ID header),
+#   so all log lines for one API call can be found with a single search.
+# --------------------------------------------------------------------------- #
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+REQUEST_ID_HEADER = "X-Request-ID"
+_request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
+
+
+class _RequestIdFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = _request_id.get()
+        return True
+
+
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s - %(levelname)s - %(name)s - [%(request_id)s] - %(message)s",
+)
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(_RequestIdFilter())
+
+logger = logging.getLogger("change_api")
 
 # --------------------------------------------------------------------------- #
 # Static data
 # --------------------------------------------------------------------------- #
 STATIC_FILE = Path(__file__).with_name("changestatic.json")
 
-logger.debug("LOADED STATIC PATH: %s", STATIC_FILE)
-
 
 def load_static(path: Path = STATIC_FILE) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as fh:
-        return json.load(fh)
+    logger.info("Loading static config from %s", path)
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        logger.exception("Failed to load static config %s", path)
+        raise
 
 
 _RAW_STATIC = load_static()
@@ -52,7 +84,16 @@ _unknown = {
     s for src, dsts in TRANSITIONS.items() for s in [src, *dsts]
 } - set(STATIC["STATUS"])
 if _unknown:
+    logger.critical("changestatic.json TRANSITIONS uses unknown statuses: %s", sorted(_unknown))
     raise RuntimeError(f"changestatic.json TRANSITIONS uses unknown statuses: {sorted(_unknown)}")
+
+logger.info(
+    "Static config loaded: %d statuses, %d transition sources, %d option fields",
+    len(STATIC["STATUS"]),
+    len(TRANSITIONS),
+    sum(isinstance(v, list) for v in STATIC.values()),
+)
+logger.debug("Status transitions: %s", TRANSITIONS)
 
 # Sign-off field -> the N/A justification field required when sign-off is "NO"
 SIGNOFF_JUSTIFICATION = {
@@ -214,26 +255,64 @@ def _match_choice(value: Optional[str], allowed: list[str]) -> Optional[str]:
 class ChangeStore:
     def create(self, req: ChangeCreateRequest) -> ChangeTicket:
         details = req.model_dump(by_alias=True, exclude_none=True)
-        with db.transaction() as cur:
-            number = db.insert_change(cur, STATIC["CHANGEEVENT"], details)
-            return ChangeTicket.model_validate(db.get_change(cur, number))
+        logger.debug(
+            "Creating change: status=%s env=%s impact=%s category=%s countries=%s",
+            details.get("STATUS"),
+            details.get("ENVIRONMENT"),
+            details.get("CHANGEIMPACT"),
+            details.get("CHANGE_CATEGORY"),
+            details.get("IMPACTED_COUNTRY"),
+        )
+        started = time.perf_counter()
+        try:
+            with db.transaction() as cur:
+                number = db.insert_change(cur, STATIC["CHANGEEVENT"], details)
+                ticket = ChangeTicket.model_validate(db.get_change(cur, number))
+        except Exception:
+            logger.exception("Failed to create change (env=%s)", details.get("ENVIRONMENT"))
+            raise
+        logger.info(
+            "Created change %s status=%s env=%s in %.1f ms",
+            number,
+            details.get("STATUS"),
+            details.get("ENVIRONMENT"),
+            (time.perf_counter() - started) * 1000,
+        )
+        return ticket
 
     def update_status(self, number: str, req: StatusUpdateRequest) -> ChangeTicket:
+        logger.debug("Status update requested: %s -> %s", number, req.status)
         target = _match_choice(req.status, STATIC["STATUS"])
         if target is None:
+            logger.warning("Status update rejected for %s: unknown status '%s'", number, req.status)
             raise HTTPException(
                 status_code=422,
                 detail=f"STATUS: '{req.status}' is not one of {STATIC['STATUS']}",
             )
 
+        started = time.perf_counter()
         with db.transaction() as cur:
             # Row lock serialises concurrent status changes on the same ticket
             current = db.lock_change_status(cur, number)
+            logger.debug(
+                "Locked %s (current=%s) after %.1f ms",
+                number,
+                current,
+                (time.perf_counter() - started) * 1000,
+            )
             if current is None:
+                logger.warning("Status update rejected: change %s not found", number)
                 raise HTTPException(status_code=404, detail=f"Change {number} not found")
 
             allowed = TRANSITIONS.get(current, [])
             if target not in allowed:
+                logger.warning(
+                    "Status update rejected for %s: %s -> %s not allowed (allowed: %s)",
+                    number.upper(),
+                    current,
+                    target,
+                    allowed,
+                )
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -246,18 +325,43 @@ class ChangeStore:
             db.update_change_status(
                 cur, number, STATUS_STATIC["CHANGEEVENT"], current, target, req.comment
             )
-            return ChangeTicket.model_validate(db.get_change(cur, number))
+            ticket = ChangeTicket.model_validate(db.get_change(cur, number))
+
+        logger.info(
+            "Change %s moved %s -> %s%s in %.1f ms",
+            ticket.change_number,
+            current,
+            target,
+            " (with comment)" if req.comment else "",
+            (time.perf_counter() - started) * 1000,
+        )
+        return ticket
 
     def get(self, number: str) -> Optional[ChangeTicket]:
+        started = time.perf_counter()
         with db.transaction() as cur:
             row = db.get_change(cur, number)
+        logger.debug(
+            "Fetched %s: %s in %.1f ms",
+            number,
+            "found" if row else "not found",
+            (time.perf_counter() - started) * 1000,
+        )
         return ChangeTicket.model_validate(row) if row else None
 
     def list(
         self, status_filter: Optional[str] = None, environment: Optional[str] = None
     ) -> list[ChangeTicket]:
+        started = time.perf_counter()
         with db.transaction() as cur:
             rows = db.list_changes(cur, status_filter, environment)
+        logger.debug(
+            "Listed %d changes (status=%s, environment=%s) in %.1f ms",
+            len(rows),
+            status_filter,
+            environment,
+            (time.perf_counter() - started) * 1000,
+        )
         return [ChangeTicket.model_validate(r) for r in rows]
 
 
@@ -268,19 +372,88 @@ store = ChangeStore()
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    db.init_pool()
+    logger.info(
+        "Starting Change Management API (log level %s); database %s:%s/%s as %s, sslmode=%s",
+        LOG_LEVEL,
+        db.POSTGRES_HOST,
+        db.POSTGRES_PORT,
+        db.POSTGRES_DB,
+        db.POSTGRES_USER,
+        db.POSTGRES_SSLMODE,
+    )
+    try:
+        db.init_pool()
+    except Exception:
+        logger.critical("Could not open the PostgreSQL pool; check postgres_* env vars", exc_info=True)
+        raise
     try:
         yield
     finally:
+        logger.info("Shutting down; closing PostgreSQL pool")
         db.close_pool()
 
 
 app = FastAPI(title="Change Management API", version="1.0.0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    """Tag each request with an id, and log method, path, status and duration."""
+    request_id = request.headers.get(REQUEST_ID_HEADER) or uuid.uuid4().hex[:12]
+    token = _request_id.set(request_id)
+    started = time.perf_counter()
+    client = request.client.host if request.client else "-"
+    logger.debug("--> %s %s from %s", request.method, request.url.path, client)
+    try:
+        response = await call_next(request)
+    except Exception:
+        logger.exception(
+            "Unhandled error on %s %s after %.1f ms",
+            request.method,
+            request.url.path,
+            (time.perf_counter() - started) * 1000,
+        )
+        raise
+    else:
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        level = (
+            logging.ERROR if response.status_code >= 500
+            else logging.WARNING if response.status_code >= 400
+            else logging.INFO
+        )
+        logger.log(
+            level,
+            "<-- %s %s %d %.1f ms (client %s)",
+            request.method,
+            request.url.path,
+            response.status_code,
+            elapsed_ms,
+            client,
+        )
+        response.headers[REQUEST_ID_HEADER] = request_id
+        return response
+    finally:
+        _request_id.reset(token)
+
+
+@app.exception_handler(RequestValidationError)
+async def log_validation_error(request: Request, exc: RequestValidationError):
+    # Log where and why validation failed, without echoing the request body
+    problems = [
+        f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg')}" for err in exc.errors()
+    ]
+    logger.warning(
+        "Validation failed on %s %s: %s", request.method, request.url.path, "; ".join(problems)
+    )
+    return await request_validation_exception_handler(request, exc)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "database": "ok" if db.ping() else "unreachable"}
+    db_ok = db.ping()
+    if not db_ok:
+        logger.error("Health check: database unreachable")
+    return {"status": "ok", "database": "ok" if db_ok else "unreachable"}
 
 
 @app.get("/changes/options")
@@ -293,6 +466,7 @@ def get_options() -> dict[str, Any]:
 def get_field_options(field: str) -> dict[str, Any]:
     key = field.upper()
     if key not in STATIC or not isinstance(STATIC[key], list):
+        logger.warning("Unknown option field requested: %s", field)
         raise HTTPException(status_code=404, detail=f"No option list for field '{field}'")
     return {key: STATIC[key]}
 
@@ -319,6 +493,7 @@ def list_changes(
 def get_change(change_number: str) -> ChangeTicket:
     ticket = store.get(change_number)
     if ticket is None:
+        logger.warning("Change %s not found", change_number)
         raise HTTPException(status_code=404, detail=f"Change {change_number} not found")
     return ticket
 
@@ -338,6 +513,7 @@ def get_allowed_transitions(change_number: str) -> dict[str, Any]:
     """Current STATUS of a ticket and the statuses it can move to next."""
     ticket = store.get(change_number)
     if ticket is None:
+        logger.warning("Transitions requested for unknown change %s", change_number)
         raise HTTPException(status_code=404, detail=f"Change {change_number} not found")
     current = ticket.details["STATUS"]
     return {
@@ -349,4 +525,4 @@ def get_allowed_transitions(change_number: str) -> dict[str, Any]:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000, log_level=LOG_LEVEL.lower())
