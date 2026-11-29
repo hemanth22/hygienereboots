@@ -50,6 +50,8 @@ DETAIL_COLUMNS: dict[str, str] = {
     "CHANGEIMPACT": "change_impact",
     "CHANGESUMMARY": "change_summary",
     "CHANGEDESCRIPTION": "change_description",
+    "SCHEDULESTARTDATETIME": "schedule_start_datetime",
+    "SCHEDULEENDDATETIME": "schedule_end_datetime",
     "UATSIGNOFF": "uat_signoff",
     "REGRESSIONSIGNOFF": "regression_signoff",
     "PERFORMANCESIGNOFF": "performance_signoff",

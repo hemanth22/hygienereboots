@@ -1,0 +1,8 @@
+{
+    "change_number": "CHG0000001",
+    "change_status": "",
+    "change_window": "2024-06-01T10:00:00",
+    
+}
+## STATUS: TASK_SCHEDULED -> TASK_IN_PROGRESS -> TASK_COMPLETED
+## STATUS: TASK_SCHEDULED -> TASK_IN_PROGRESS -> TASK_FAILED

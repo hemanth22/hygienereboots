@@ -43,3 +43,11 @@ CREATE TABLE IF NOT EXISTS hygienereboot_schedular.schedular (
 --    (the index is created in the table's schema automatically)
 CREATE INDEX IF NOT EXISTS ix_schedular_due ON hygienereboot_schedular.schedular (change_scheduleat)
     WHERE status = 'PENDING';
+
+-- 4. Unique identifier for each row
+--    gen_random_uuid() is built in from PostgreSQL 13, no extension needed.
+--    Rows that already exist get a UUID filled in. If the column is already
+--    there, the whole statement is skipped (with a notice), so re-runs are safe.
+ALTER TABLE hygienereboot_schedular.schedular
+    ADD COLUMN IF NOT EXISTS schedular_id UUID NOT NULL DEFAULT gen_random_uuid()
+        CONSTRAINT uq_schedular_schedular_id UNIQUE;

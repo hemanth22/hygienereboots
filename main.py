@@ -26,7 +26,7 @@ import os
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -143,6 +143,10 @@ class ChangeCreateRequest(BaseModel):
     change_summary: str = Field(alias="CHANGESUMMARY", min_length=1, max_length=200)
     change_description: str = Field(alias="CHANGEDESCRIPTION", min_length=1)
 
+    # "2026-12-03 08:30:00" or ISO 8601; times without an offset are taken as UTC
+    schedule_start_datetime: Optional[datetime] = Field(default=None, alias="SCHEDULESTARTDATETIME")
+    schedule_end_datetime: Optional[datetime] = Field(default=None, alias="SCHEDULEENDDATETIME")
+
     uat_signoff: str = Field(alias="UATSIGNOFF")
     regression_signoff: str = Field(alias="REGRESSIONSIGNOFF")
     performance_signoff: str = Field(alias="PERFORMANCESIGNOFF")
@@ -201,6 +205,17 @@ class ChangeCreateRequest(BaseModel):
                     setattr(self, _attr(just_key), match)
             elif justification:
                 errors.append(f"{just_key} must be empty when {signoff_key} is 'YES'")
+
+        # Schedule window: naive times -> UTC; both or neither; end must be after start
+        if self.schedule_start_datetime and self.schedule_start_datetime.tzinfo is None:
+            self.schedule_start_datetime = self.schedule_start_datetime.replace(tzinfo=timezone.utc)
+        if self.schedule_end_datetime and self.schedule_end_datetime.tzinfo is None:
+            self.schedule_end_datetime = self.schedule_end_datetime.replace(tzinfo=timezone.utc)
+        start, end = self.schedule_start_datetime, self.schedule_end_datetime
+        if (start is None) != (end is None):
+            errors.append("SCHEDULESTARTDATETIME and SCHEDULEENDDATETIME must be given together")
+        elif start is not None and end is not None and end <= start:
+            errors.append("SCHEDULEENDDATETIME must be after SCHEDULESTARTDATETIME")
 
         if self.status not in CREATE_ALLOWED_STATUS:
             errors.append(f"STATUS on create must be one of {sorted(CREATE_ALLOWED_STATUS)}")
