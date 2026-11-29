@@ -24,6 +24,9 @@ redis_port = int(os.environ.get('redis_port', '6379'))
 redis_password = os.environ.get('redis_password')
 redis_username = os.environ.get('redis_username')
 
+# Hash that update_redis() writes the ticket cache to
+REDIS_KEY = 'changeslist'
+
 # Global Redis client
 redis_client = redis.StrictRedis(
     host=redis_host,
@@ -123,6 +126,36 @@ def update_redis(data):
     except Exception as e:
         logger.error(f"Error updating Redis: {e}")
         raise
+
+def check_redis_database(key=REDIS_KEY):
+    """
+    Checks that Redis is reachable and that the cache hash exists.
+    Returns a dict; never raises (connection errors are reported as "reachable": False).
+    """
+    result = {
+        "reachable": False,
+        "key": key,
+        "key_exists": False,
+        "type": None,
+        "fields": None,
+    }
+    if not redis_host:
+        result["error"] = "redis_host environment variable not set"
+        return result
+
+    try:
+        redis_client.ping()
+        result["reachable"] = True
+        result["key_exists"] = bool(redis_client.exists(key))
+        if result["key_exists"]:
+            result["type"] = redis_client.type(key)
+            if result["type"] == "hash":
+                result["fields"] = redis_client.hlen(key)
+        logger.info(f"Redis check: {result}")
+    except Exception as e:
+        logger.error(f"Redis check failed: {e}")
+        result["error"] = str(e)
+    return result
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')

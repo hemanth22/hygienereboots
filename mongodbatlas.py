@@ -19,6 +19,10 @@ POSTGRES_PORT = os.environ.get('postgres_port')
 POSTGRES_USER = os.environ.get('postgres_user')
 POSTGRES_PASSWORD = os.environ.get('postgres_password')
 
+# Where update_mongodb_data() writes the ticket cache
+MONGODB_DATABASE = 'changeslist'
+MONGODB_COLLECTION = 'changeslist'
+
 def get_db_connection_for_calender():
     try:
         connection = psycopg2.connect(
@@ -143,8 +147,8 @@ def update_mongodb_data(data):
         client = MongoClient(mongodb_uri, server_api=ServerApi('1'), tlsCAFile=certifi.where())
 
         # Connect to your preferred database and collection
-        db = client['changeslist']
-        collection = db['changeslist']
+        db = client[MONGODB_DATABASE]
+        collection = db[MONGODB_COLLECTION]
 
         # Clear the old cache
         collection.delete_many({})
@@ -164,6 +168,51 @@ def update_mongodb_data(data):
     finally:
         if 'client' in locals():
             client.close()
+
+def check_mongodb_database(database=MONGODB_DATABASE, collection_name=MONGODB_COLLECTION):
+    """
+    Checks that MongoDB is reachable and that the cache database and collection exist.
+    Returns a dict; never raises (connection errors are reported as "reachable": False).
+    """
+    result = {
+        "reachable": False,
+        "database": database,
+        "database_exists": False,
+        "collection": collection_name,
+        "collection_exists": False,
+        "documents": None,
+    }
+    mongodb_uri = os.environ.get("MONGODB_CLOUD")
+    if not mongodb_uri:
+        result["error"] = "MONGODB_CLOUD environment variable not set"
+        return result
+
+    client = None
+    try:
+        # Short timeout so a down cluster doesn't hang the API call for 30s
+        client = MongoClient(
+            mongodb_uri,
+            server_api=ServerApi('1'),
+            tlsCAFile=certifi.where(),
+            serverSelectionTimeoutMS=5000,
+        )
+        client.admin.command('ping')
+        result["reachable"] = True
+
+        result["database_exists"] = database in client.list_database_names()
+        if result["database_exists"]:
+            db = client[database]
+            result["collection_exists"] = collection_name in db.list_collection_names()
+            if result["collection_exists"]:
+                result["documents"] = db[collection_name].count_documents({})
+        logger.info(f"MongoDB check: {result}")
+    except Exception as e:
+        logger.error(f"MongoDB check failed: {e}")
+        result["error"] = str(e)
+    finally:
+        if client is not None:
+            client.close()
+    return result
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')

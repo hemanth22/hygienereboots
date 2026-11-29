@@ -50,6 +50,11 @@ Once it is running:
 | POST | `/sync` | Manually copy all tickets from PostgreSQL to Redis and MongoDB (200 ok, 502 if any target failed) |
 | POST | `/sync/redis` | Manually copy all tickets from PostgreSQL to Redis |
 | POST | `/sync/mongodb` | Manually copy all tickets from PostgreSQL to MongoDB |
+| GET | `/check` | Verify the Redis and MongoDB cache databases both exist |
+| GET | `/check/redis` | Verify Redis is reachable and the `changeslist` hash exists (returns its field count) |
+| GET | `/check/mongodb` | Verify MongoDB is reachable and the `changeslist` database and collection exist (returns the document count) |
+
+The `/check` endpoints return 200 when the database exists, 404 when the server is reachable but the database, collection or key is missing, and 503 when the server cannot be reached or its env vars are not set. `/check` returns the worst of the two.
 
 ## Creating a change
 
