@@ -28,13 +28,21 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, status
+from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    WithJsonSchema,
+    model_validator,
+)
 
 import mongodbatlas
 import postgres as db
@@ -128,6 +136,72 @@ CREATE_ALLOWED_STATUS = {"DRAFT", "SUBMITTED"}
 
 
 # --------------------------------------------------------------------------- #
+# Schedule datetimes: exactly "YYYY-MM-DDTHH:MM:SS", taken as UTC
+# --------------------------------------------------------------------------- #
+SCHEDULE_FORMAT = "%Y-%m-%dT%H:%M:%S"
+SCHEDULE_FORMAT_LABEL = "YYYY-MM-DDTHH:MM:SS"
+
+
+def _parse_schedule(value: Any) -> Any:
+    if value is None or isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"must be a string in {SCHEDULE_FORMAT_LABEL} format")
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, SCHEDULE_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise ValueError(
+            f"'{value}' must be in {SCHEDULE_FORMAT_LABEL} format, e.g. 2026-12-03T08:30:00"
+        ) from None
+
+
+ScheduleDateTime = Annotated[
+    datetime,
+    BeforeValidator(_parse_schedule),
+    PlainSerializer(lambda dt: dt.astimezone(timezone.utc).strftime(SCHEDULE_FORMAT), when_used="json"),
+    WithJsonSchema(
+        {
+            "type": "string",
+            "pattern": r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$",
+            "description": f"{SCHEDULE_FORMAT_LABEL} (UTC)",
+            "example": "2026-12-03T08:30:00",
+        }
+    ),
+]
+
+# Example request body shown in /docs
+CHANGE_CREATE_EXAMPLE: dict[str, Any] = {
+    "CHANGETYPE1": "NORMAL",
+    "CHANGETYPE2": "BAU",
+    "CHANGETYPE3": "MAINTENENACE",
+    "CHANGE_CATEGORY": "INFRASTRUCTURE",
+    "CHANGEIMPACT": "LOW",
+    "CHANGESUMMARY": "Automated hygiene server reboots change",
+    "CHANGEDESCRIPTION": "Automated hygiene server reboots change to reboot servers which are not restart for more than 120 days",
+    "SCHEDULESTARTDATETIME": "2026-12-03T08:30:00",
+    "SCHEDULEENDDATETIME": "2026-12-03T20:30:00",
+    "UATSIGNOFF": "NO",
+    "REGRESSIONSIGNOFF": "NO",
+    "PERFORMANCESIGNOFF": "NO",
+    "ROLLBACKSIGNOFF": "NO",
+    "UATNAJUSTIFICATION": "Restart Servers/Services",
+    "REGRESSIONNAJUSTIFICATION": "Restart Servers/Services",
+    "PERFORMANCENAJUSTIFICATION": "Restart Servers/Services",
+    "ROLLBACKNAJUSTIFICATION": "Restart Servers/Services",
+    "IMPLEMENTATIONPLAN": "Automated hygiene server reboots change to reboot servers which are not restart for more than 120 days",
+    "POSTIMPLEMENTATIONVALIDATIONPLAN": "Once reboot is completed check servers are reachable and check uptime -s and ensure netprobes are up",
+    "ROLLBACKPLAN": "NA",
+    "POSTROLLBACKVALIDATIONPLAN": "NA",
+    "IMPACTED_COUNTRY": ["UNITED KINGDOM"],
+    "ENVIRONMENT": "PRODUCTION",
+    "STATUS": "DRAFT",
+}
+
+
+# --------------------------------------------------------------------------- #
 # Models
 # --------------------------------------------------------------------------- #
 class ChangeCreateRequest(BaseModel):
@@ -143,9 +217,9 @@ class ChangeCreateRequest(BaseModel):
     change_summary: str = Field(alias="CHANGESUMMARY", min_length=1, max_length=200)
     change_description: str = Field(alias="CHANGEDESCRIPTION", min_length=1)
 
-    # "2026-12-03 08:30:00" or ISO 8601; times without an offset are taken as UTC
-    schedule_start_datetime: Optional[datetime] = Field(default=None, alias="SCHEDULESTARTDATETIME")
-    schedule_end_datetime: Optional[datetime] = Field(default=None, alias="SCHEDULEENDDATETIME")
+    # "YYYY-MM-DDTHH:MM:SS", taken as UTC
+    schedule_start_datetime: Optional[ScheduleDateTime] = Field(default=None, alias="SCHEDULESTARTDATETIME")
+    schedule_end_datetime: Optional[ScheduleDateTime] = Field(default=None, alias="SCHEDULEENDDATETIME")
 
     uat_signoff: str = Field(alias="UATSIGNOFF")
     regression_signoff: str = Field(alias="REGRESSIONSIGNOFF")
@@ -206,11 +280,7 @@ class ChangeCreateRequest(BaseModel):
             elif justification:
                 errors.append(f"{just_key} must be empty when {signoff_key} is 'YES'")
 
-        # Schedule window: naive times -> UTC; both or neither; end must be after start
-        if self.schedule_start_datetime and self.schedule_start_datetime.tzinfo is None:
-            self.schedule_start_datetime = self.schedule_start_datetime.replace(tzinfo=timezone.utc)
-        if self.schedule_end_datetime and self.schedule_end_datetime.tzinfo is None:
-            self.schedule_end_datetime = self.schedule_end_datetime.replace(tzinfo=timezone.utc)
+        # Schedule window: both or neither; end must be after start
         start, end = self.schedule_start_datetime, self.schedule_end_datetime
         if (start is None) != (end is None):
             errors.append("SCHEDULESTARTDATETIME and SCHEDULEENDDATETIME must be given together")
@@ -564,7 +634,13 @@ def get_field_options(field: str) -> dict[str, Any]:
     response_model_by_alias=True,
     status_code=status.HTTP_201_CREATED,
 )
-def create_change(req: ChangeCreateRequest, background_tasks: BackgroundTasks) -> ChangeTicket:
+def create_change(
+    req: Annotated[
+        ChangeCreateRequest,
+        Body(openapi_examples={"draft": {"summary": "New DRAFT change", "value": CHANGE_CREATE_EXAMPLE}}),
+    ],
+    background_tasks: BackgroundTasks,
+) -> ChangeTicket:
     ticket = store.create(req)
     background_tasks.add_task(sync_caches, f"created {ticket.change_number}")
     return ticket

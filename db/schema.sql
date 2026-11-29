@@ -137,7 +137,9 @@ SELECT
             'CHANGEIMPACT',                     t.change_impact,
             'CHANGESUMMARY',                    t.change_summary,
             'CHANGEDESCRIPTION',                t.change_description,
-            'UATSIGNOFF',                       t.uat_signoff,
+            'SCHEDULESTARTDATETIME',            to_char(t.schedule_start_datetime AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
+            'SCHEDULEENDDATETIME',              to_char(t.schedule_end_datetime   AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
+            'UATSIGNOFF',                      t.uat_signoff,
             'REGRESSIONSIGNOFF',                t.regression_signoff,
             'PERFORMANCESIGNOFF',               t.performance_signoff,
             'ROLLBACKSIGNOFF',                  t.rollback_signoff,
@@ -154,9 +156,7 @@ SELECT
                    FROM change_impacted_country c
                   WHERE c.change_number = t.change_number), '[]'::json),
             'ENVIRONMENT',                      t.environment,
-            'STATUS',                           t.status,
-            'SCHEDULESTARTDATETIME', to_char(t.schedule_start_datetime AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-            'SCHEDULEENDDATETIME',   to_char(t.schedule_end_datetime   AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+            'STATUS',                           t.status
         )),
         'STATUSHISTORY', COALESCE(
             (SELECT json_agg(json_build_object(
