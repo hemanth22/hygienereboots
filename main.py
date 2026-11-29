@@ -2,6 +2,9 @@
 Change Management API - change ticket creation driven by changestatic.json.
 
 Tickets are stored in PostgreSQL (see postgres.py and db/schema.sql).
+After every create / status change (and once at startup) PostgreSQL is copied
+to Redis (redislabs.py) and MongoDB (mongodbatlas.py) in parallel, in the background.
+Extra env vars: redis_host / redis_port / redis_username / redis_password, MONGODB_CLOUD
 
 Run:
     python -m pip install -r requirements.txt
@@ -14,6 +17,8 @@ Docs: http://127.0.0.1:8000/docs
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import contextvars
 import json
 import logging
@@ -25,12 +30,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request, status
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+import mongodbatlas
 import postgres as db
+import redislabs
 
 # --------------------------------------------------------------------------- #
 # Logging
@@ -368,6 +375,53 @@ class ChangeStore:
 store = ChangeStore()
 
 # --------------------------------------------------------------------------- #
+# Cache sync: PostgreSQL -> Redis + MongoDB, both targets in parallel
+#   The redislabs / mongodbatlas helpers are blocking (psycopg2, redis, pymongo),
+#   so each runs in a worker thread and asyncio.gather awaits both together.
+#   The lock stops two syncs interleaving their delete-then-write steps.
+# --------------------------------------------------------------------------- #
+_cache_sync_lock = asyncio.Lock()
+
+
+def _sync_redis() -> int:
+    data = redislabs.get_postgres_data()
+    if data is None:
+        raise RuntimeError("could not read changes from PostgreSQL for Redis")
+    redislabs.update_redis(data)
+    return len(data)
+
+
+def _sync_mongodb() -> int:
+    data = mongodbatlas.get_postgres_data_for_calender()
+    if data is None:
+        raise RuntimeError("could not read changes from PostgreSQL for MongoDB")
+    mongodbatlas.update_mongodb_data(data)
+    return len(data)
+
+
+async def sync_caches(reason: str) -> None:
+    """Copy all tickets from PostgreSQL to Redis and MongoDB concurrently. Never raises."""
+    async with _cache_sync_lock:
+        started = time.perf_counter()
+        results = await asyncio.gather(
+            asyncio.to_thread(_sync_redis),
+            asyncio.to_thread(_sync_mongodb),
+            return_exceptions=True,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        for target, result in zip(("Redis", "MongoDB"), results):
+            if isinstance(result, BaseException):
+                logger.error(
+                    "%s sync failed (%s) after %.1f ms: %s",
+                    target, reason, elapsed_ms, result, exc_info=result,
+                )
+            else:
+                logger.info(
+                    "%s sync done (%s): %d changes in %.1f ms", target, reason, result, elapsed_ms
+                )
+
+
+# --------------------------------------------------------------------------- #
 # API
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
@@ -386,9 +440,15 @@ async def lifespan(_: FastAPI):
     except Exception:
         logger.critical("Could not open the PostgreSQL pool; check postgres_* env vars", exc_info=True)
         raise
+    # Warm the caches without delaying startup
+    startup_sync = asyncio.create_task(sync_caches("startup"))
     try:
         yield
     finally:
+        if not startup_sync.done():
+            startup_sync.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await startup_sync
         logger.info("Shutting down; closing PostgreSQL pool")
         db.close_pool()
 
@@ -477,8 +537,10 @@ def get_field_options(field: str) -> dict[str, Any]:
     response_model_by_alias=True,
     status_code=status.HTTP_201_CREATED,
 )
-def create_change(req: ChangeCreateRequest) -> ChangeTicket:
-    return store.create(req)
+def create_change(req: ChangeCreateRequest, background_tasks: BackgroundTasks) -> ChangeTicket:
+    ticket = store.create(req)
+    background_tasks.add_task(sync_caches, f"created {ticket.change_number}")
+    return ticket
 
 
 @app.get("/changes", response_model=list[ChangeTicket], response_model_by_alias=True)
@@ -503,9 +565,15 @@ def get_change(change_number: str) -> ChangeTicket:
     response_model=ChangeTicket,
     response_model_by_alias=True,
 )
-def update_change_status(change_number: str, req: StatusUpdateRequest) -> ChangeTicket:
+def update_change_status(
+    change_number: str, req: StatusUpdateRequest, background_tasks: BackgroundTasks
+) -> ChangeTicket:
     """Move a ticket to a new STATUS, following TRANSITIONS in changestatic.json."""
-    return store.update_status(change_number, req)
+    ticket = store.update_status(change_number, req)
+    background_tasks.add_task(
+        sync_caches, f"{ticket.change_number} -> {ticket.details.get('STATUS')}"
+    )
+    return ticket
 
 
 @app.get("/changes/{change_number}/transitions")

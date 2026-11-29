@@ -20,7 +20,7 @@ POSTGRES_PASSWORD = os.environ.get('postgres_password')
 
 # Redis variables
 redis_host = os.environ.get('redis_host')
-redis_port = os.environ.get('redis_port')
+redis_port = int(os.environ.get('redis_port', '6379'))
 redis_password = os.environ.get('redis_password')
 redis_username = os.environ.get('redis_username')
 
@@ -83,16 +83,13 @@ def get_postgres_data():
 
     try:
         logger.info(f"Executing query for date: {formatted_date}")
-        cursor.execute(query, (formatted_date,))
-        row = cursor.fetchone()
-        
-        if row and row[0]:
-            messages = row[0]
-            logger.info(f"Fetched {len(messages)} messages from DB.")
-            return messages
-        else:
-            logger.info("No messages found for today.")
-            return []
+        cursor.execute(query)
+        rows = cursor.fetchall()
+
+        # {change_number: ticket_json text} -> stored as fields of the 'changeslist' hash
+        messages = {field: value for _key, field, value in rows}
+        logger.info(f"Fetched {len(messages)} messages from DB.")
+        return messages
 
     except Exception as e:
         logger.error(f"Error during processing: {e}")
@@ -103,34 +100,29 @@ def get_postgres_data():
 
 def update_redis(data):
     """
-    Updates Redis with the provided data.
+    Replaces the 'changeslist' hash in Redis with {change_number: ticket_json}.
+    Raises on failure so callers can report the error.
     """
     try:
-        # Check connection
-
-        
         logger.info(f"Redis connection check {redis_client.ping()}")
 
+        # Delete + rewrite in one MULTI/EXEC so readers never see a half-written hash
+        pipe = redis_client.pipeline(transaction=True)
+        pipe.delete('changeslist')
         if data:
-             # Convert to JSON string for Redis
-            messages_json = json.dumps(data)
-            
-            # Store in Redis
-            redis_client.delete('changeslist')
-            logger.info("Deleted 'changeslist' key from Redis.")
-            logger.debug(f"Verify purge: {redis_client.get('changeslist')}")
-            logger.debug(f"Data to be stored in Redis: {messages_json}")
-            redis_client.set('changeslist', messages_json)
-            logger.info("Successfully updated 'changeslist' key in Redis.")
-            logger.debug(f"Verify update: {redis_client.get('changeslist')}")
+            logger.debug(f"Data to be stored in Redis: {json.dumps(data)}")
+            pipe.hset('changeslist', mapping=data)
         else:
-            logger.info("Data is empty or None. Clearing Redis key.")
-            redis_client.delete('changeslist')
+            logger.info("Data is empty. Clearing Redis key.")
+        pipe.execute()
+        logger.info(f"Successfully updated 'changeslist' hash in Redis ({len(data or {})} fields).")
 
     except redis.ConnectionError as e:
         logger.error(f"Redis connection error: {e}")
+        raise
     except Exception as e:
-         logger.error(f"Error updating Redis: {e}")
+        logger.error(f"Error updating Redis: {e}")
+        raise
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
