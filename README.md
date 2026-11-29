@@ -47,6 +47,9 @@ Once it is running:
 | GET | `/changes/{change_number}` | Get one ticket, e.g. `CHG0000001` |
 | PATCH | `/changes/{change_number}/status` | Move a ticket to a new status |
 | GET | `/changes/{change_number}/transitions` | Current status and the statuses it can move to next |
+| POST | `/sync` | Manually copy all tickets from PostgreSQL to Redis and MongoDB (200 ok, 502 if any target failed) |
+| POST | `/sync/redis` | Manually copy all tickets from PostgreSQL to Redis |
+| POST | `/sync/mongodb` | Manually copy all tickets from PostgreSQL to MongoDB |
 
 ## Creating a change
 

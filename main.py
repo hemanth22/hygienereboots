@@ -33,6 +33,7 @@ from typing import Any, Optional
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 import mongodbatlas
@@ -399,26 +400,37 @@ def _sync_mongodb() -> int:
     return len(data)
 
 
-async def sync_caches(reason: str) -> None:
-    """Copy all tickets from PostgreSQL to Redis and MongoDB concurrently. Never raises."""
+SYNC_TARGETS = {"redis": ("Redis", _sync_redis), "mongodb": ("MongoDB", _sync_mongodb)}
+
+
+async def sync_caches(reason: str, targets: tuple[str, ...] = tuple(SYNC_TARGETS)) -> dict[str, Any]:
+    """Copy all tickets from PostgreSQL to the given targets concurrently.
+
+    Never raises; returns {target: {"status": "ok"|"failed", ...}} for each target.
+    """
     async with _cache_sync_lock:
         started = time.perf_counter()
         results = await asyncio.gather(
-            asyncio.to_thread(_sync_redis),
-            asyncio.to_thread(_sync_mongodb),
+            *(asyncio.to_thread(SYNC_TARGETS[t][1]) for t in targets),
             return_exceptions=True,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000
-        for target, result in zip(("Redis", "MongoDB"), results):
+        summary: dict[str, Any] = {}
+        for target, result in zip(targets, results):
+            label = SYNC_TARGETS[target][0]
             if isinstance(result, BaseException):
                 logger.error(
                     "%s sync failed (%s) after %.1f ms: %s",
-                    target, reason, elapsed_ms, result, exc_info=result,
+                    label, reason, elapsed_ms, result, exc_info=result,
                 )
+                summary[target] = {"status": "failed", "error": str(result)}
             else:
                 logger.info(
-                    "%s sync done (%s): %d changes in %.1f ms", target, reason, result, elapsed_ms
+                    "%s sync done (%s): %d changes in %.1f ms", label, reason, result, elapsed_ms
                 )
+                summary[target] = {"status": "ok", "changes": result}
+        summary["elapsed_ms"] = round(elapsed_ms, 1)
+        return summary
 
 
 # --------------------------------------------------------------------------- #
@@ -589,6 +601,36 @@ def get_allowed_transitions(change_number: str) -> dict[str, Any]:
         "CURRENTSTATUS": current,
         "ALLOWEDNEXTSTATUS": TRANSITIONS.get(current, []),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Manual cache sync triggers
+#   Wait for the copy to finish and report per-target results.
+#   200 when every target succeeded, 502 when any target failed.
+# --------------------------------------------------------------------------- #
+async def _manual_sync(targets: tuple[str, ...]) -> JSONResponse:
+    logger.info("Manual sync requested for %s", ", ".join(targets))
+    summary = await sync_caches("manual", targets)
+    failed = any(summary[t]["status"] == "failed" for t in targets)
+    return JSONResponse(status_code=502 if failed else 200, content=summary)
+
+
+@app.post("/sync")
+async def sync_all() -> JSONResponse:
+    """Manually copy all tickets from PostgreSQL to both Redis and MongoDB."""
+    return await _manual_sync(("redis", "mongodb"))
+
+
+@app.post("/sync/redis")
+async def sync_redis() -> JSONResponse:
+    """Manually copy all tickets from PostgreSQL to Redis."""
+    return await _manual_sync(("redis",))
+
+
+@app.post("/sync/mongodb")
+async def sync_mongodb() -> JSONResponse:
+    """Manually copy all tickets from PostgreSQL to MongoDB."""
+    return await _manual_sync(("mongodb",))
 
 
 if __name__ == "__main__":
