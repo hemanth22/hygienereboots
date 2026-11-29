@@ -639,14 +639,14 @@ async def sync_mongodb() -> JSONResponse:
 #   200 = exists, 404 = reachable but database/collection/key missing,
 #   503 = unreachable or misconfigured.
 # --------------------------------------------------------------------------- #
-def _check_redis() -> dict[str, Any]:
-    result = redislabs.check_redis_database()
+def _check_redis(include_raw: bool = False) -> dict[str, Any]:
+    result = redislabs.check_redis_database(include_raw=include_raw)
     result["exists"] = result["key_exists"]
     return result
 
 
-def _check_mongodb() -> dict[str, Any]:
-    result = mongodbatlas.check_mongodb_database()
+def _check_mongodb(include_raw: bool = False) -> dict[str, Any]:
+    result = mongodbatlas.check_mongodb_database(include_raw=include_raw)
     result["exists"] = result["database_exists"] and result["collection_exists"]
     return result
 
@@ -660,12 +660,19 @@ def _check_status_code(result: dict[str, Any]) -> int:
     return 200 if result["exists"] else 404
 
 
-async def _run_checks(targets: tuple[str, ...]) -> JSONResponse:
-    results = await asyncio.gather(*(asyncio.to_thread(CHECK_TARGETS[t]) for t in targets))
+async def _run_checks(targets: tuple[str, ...], include_raw: bool = False) -> JSONResponse:
+    results = await asyncio.gather(
+        *(asyncio.to_thread(CHECK_TARGETS[t], include_raw) for t in targets)
+    )
     summary = dict(zip(targets, results))
     code = max(_check_status_code(r) for r in results)
     if code != 200:
-        logger.warning("Database check (%s) returned %d: %s", ", ".join(targets), code, summary)
+        logger.warning(
+            "Database check (%s) returned %d: %s",
+            ", ".join(targets),
+            code,
+            {t: {k: v for k, v in r.items() if k != "raw"} for t, r in summary.items()},
+        )
     if len(targets) == 1:
         return JSONResponse(status_code=code, content=summary[targets[0]])
     return JSONResponse(status_code=code, content=summary)
@@ -679,14 +686,14 @@ async def check_all() -> JSONResponse:
 
 @app.get("/check/redis")
 async def check_redis() -> JSONResponse:
-    """Verify Redis is reachable and the 'changeslist' hash exists."""
-    return await _run_checks(("redis",))
+    """Verify Redis is reachable and the 'changeslist' hash exists; 'raw' holds the hash as stored."""
+    return await _run_checks(("redis",), include_raw=True)
 
 
 @app.get("/check/mongodb")
 async def check_mongodb() -> JSONResponse:
-    """Verify MongoDB is reachable and the 'changeslist' database and collection exist."""
-    return await _run_checks(("mongodb",))
+    """Verify MongoDB is reachable and the 'changeslist' collection exists; 'raw' holds its documents."""
+    return await _run_checks(("mongodb",), include_raw=True)
 
 
 if __name__ == "__main__":

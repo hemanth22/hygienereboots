@@ -127,9 +127,10 @@ def update_redis(data):
         logger.error(f"Error updating Redis: {e}")
         raise
 
-def check_redis_database(key=REDIS_KEY):
+def check_redis_database(key=REDIS_KEY, include_raw=False):
     """
     Checks that Redis is reachable and that the cache hash exists.
+    With include_raw, also returns the hash's fields exactly as stored ({change_number: ticket_json text}).
     Returns a dict; never raises (connection errors are reported as "reachable": False).
     """
     result = {
@@ -152,6 +153,13 @@ def check_redis_database(key=REDIS_KEY):
             if result["type"] == "hash":
                 result["fields"] = redis_client.hlen(key)
         logger.info(f"Redis check: {result}")
+        if include_raw:
+            if result["type"] == "hash":
+                result["raw"] = redis_client.hgetall(key)
+            elif result["type"] == "string":
+                result["raw"] = redis_client.get(key)
+            else:
+                result["raw"] = None
     except Exception as e:
         logger.error(f"Redis check failed: {e}")
         result["error"] = str(e)

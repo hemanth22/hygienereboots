@@ -6,6 +6,7 @@ import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import certifi
+from bson import json_util
 from pymongo.mongo_client import MongoClient
 from pymongo.server_api import ServerApi
 
@@ -169,9 +170,10 @@ def update_mongodb_data(data):
         if 'client' in locals():
             client.close()
 
-def check_mongodb_database(database=MONGODB_DATABASE, collection_name=MONGODB_COLLECTION):
+def check_mongodb_database(database=MONGODB_DATABASE, collection_name=MONGODB_COLLECTION, include_raw=False):
     """
     Checks that MongoDB is reachable and that the cache database and collection exist.
+    With include_raw, also returns every document in the collection as stored.
     Returns a dict; never raises (connection errors are reported as "reachable": False).
     """
     result = {
@@ -206,6 +208,12 @@ def check_mongodb_database(database=MONGODB_DATABASE, collection_name=MONGODB_CO
             if result["collection_exists"]:
                 result["documents"] = db[collection_name].count_documents({})
         logger.info(f"MongoDB check: {result}")
+        if include_raw:
+            # json_util handles BSON types (ObjectId, datetime) that plain JSON can't
+            result["raw"] = (
+                json.loads(json_util.dumps(db[collection_name].find({}).sort("_id", 1)))
+                if result["collection_exists"] else None
+            )
     except Exception as e:
         logger.error(f"MongoDB check failed: {e}")
         result["error"] = str(e)
